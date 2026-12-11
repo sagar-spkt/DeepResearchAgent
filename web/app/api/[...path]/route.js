@@ -1,3 +1,5 @@
+// Same-origin proxy: /api/* -> FastAPI. Adds the user's identity from the encrypted
+// session cookie, drops any browser-supplied auth headers and blocks cross-origin writes.
 import {cookies} from 'next/headers';
 import {configuration, sessionHeaders, sameOriginMutation, hasDuplicateSessionCookies, SESSION_COOKIE} from '../../../lib/auth.mjs';
 

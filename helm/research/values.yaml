@@ -1,16 +1,12 @@
-{
-  "environment": "staging",
-  "backendImage": "",
-  "webImage": "",
-  "applicationSecret": "research-application",
-  "webSecret": "research-web-env",
-  "bootstrapSecret": "research-db-bootstrap",
-  "model": {
-    "bedrockModelId": "amazon.nova-pro-v1:0"
-  },
-  "ingress": {
-    "enabled": false,
-    "host": "",
-    "certificateArn": ""
-  }
-}
+environment: staging
+backendImage: ''
+webImage: ''
+applicationSecret: research-application
+webSecret: research-web-env
+bootstrapSecret: research-db-bootstrap
+model:
+  bedrockModelId: amazon.nova-pro-v1:0
+ingress:
+  enabled: false
+  host: ''
+  certificateArn: ''

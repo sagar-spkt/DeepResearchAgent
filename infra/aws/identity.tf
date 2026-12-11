@@ -56,7 +56,7 @@ resource "aws_acm_certificate" "app" {
 }
 
 resource "aws_route53_record" "certificate_validation" {
-  zone_id         = data.aws_route53_zone.main.zone_id
+  zone_id         = aws_route53_zone.main.zone_id
   name            = one(aws_acm_certificate.app.domain_validation_options).resource_record_name
   type            = one(aws_acm_certificate.app.domain_validation_options).resource_record_type
   ttl             = 60

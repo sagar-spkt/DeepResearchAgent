@@ -14,9 +14,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from research_app.config import Settings
 from research_app.db import create_session_factory, migrate
+from research_app.eval_budget import ModelGenerationBudget
 from research_app.models import Attachment, Chunk, Conversation, Document, Run, User, now
 from research_app.research import (
-    ModelGenerationBudget,
     RunStopped,
     execute_research,
     initialize_checkpoints,

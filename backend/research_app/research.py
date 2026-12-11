@@ -1,4 +1,21 @@
-"""Durable Deep Agents execution with run-scoped tools and authorization guards."""
+"""The research agent: one call to `execute_research` runs one research request.
+
+Built on the Deep Agents SDK (`create_deep_agent`), which provides planning,
+sub-agents ("task" tool), a scratch filesystem and context summarization on top
+of LangGraph. We add:
+
+* Three tools bound to this run and user (`RunTools`): `retrieve_documents`
+  (the user's attached files), `web_search` and `read_webpage` (Tavily).
+* `RunGuard` middleware that re-checks before every model and tool call that
+  the run is still allowed to continue: not cancelled, user still approved,
+  lease still ours, under the 15-minute limit. It also caps parallel sub-agents at 2.
+* Durable state: LangGraph checkpoints in PostgreSQL, one thread per
+  conversation, so a restarted worker resumes mid-run and follow-up questions
+  see earlier context. `FencedCheckpointer` refuses writes from a worker that
+  lost its lease.
+* A system prompt that requires citations and treats all source text as
+  untrusted data (prompt-injection defence).
+"""
 
 import json
 import threading
@@ -11,7 +28,6 @@ from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.rate_limiters import BaseRateLimiter
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from sqlalchemy import func, select
 
@@ -23,95 +39,11 @@ from .retrieval import retrieve
 
 
 class RunStopped(RuntimeError):
-    pass
-
-
-class ModelGenerationBudget(BaseRateLimiter):
-    """Conservative per-run reservations for live evaluation model calls."""
-
-    def __init__(
-        self,
-        *,
-        max_generations,
-        max_input_tokens,
-        max_output_tokens,
-        input_context_tokens,
-        output_tokens_per_generation,
-    ):
-        self.max_generations = max_generations
-        self.max_input_tokens = max_input_tokens
-        self.max_output_tokens = max_output_tokens
-        self.input_context_tokens = input_context_tokens
-        self.output_tokens_per_generation = output_tokens_per_generation
-        self.generations = 0
-        self.input_reserved = 0
-        self.output_reserved = 0
-        self.model_usage_records = 0
-        self.actual_input_tokens = 0
-        self.actual_output_tokens = 0
-        self.tavily_requests = 0
-        self.tavily_usage_records = 0
-        self.tavily_credits_reported = 0
-        self.lock = threading.Lock()
-
-    def reserve(self):
-        with self.lock:
-            if self.generations >= self.max_generations:
-                raise RunStopped("Evaluation model-generation budget exhausted")
-            if self.input_reserved + self.input_context_tokens > self.max_input_tokens:
-                raise RunStopped("Evaluation input-token budget exhausted")
-            if self.output_reserved + self.output_tokens_per_generation > self.max_output_tokens:
-                raise RunStopped("Evaluation output-token budget exhausted")
-            self.generations += 1
-            self.input_reserved += self.input_context_tokens
-            self.output_reserved += self.output_tokens_per_generation
-
-    def acquire(self, *, blocking=True):
-        self.reserve()
-        return True
-
-    async def aacquire(self, *, blocking=True):
-        self.reserve()
-        return True
-
-    def record_model_usage(self, input_tokens, output_tokens):
-        with self.lock:
-            self.model_usage_records += 1
-            self.actual_input_tokens += max(0, int(input_tokens))
-            self.actual_output_tokens += max(0, int(output_tokens))
-
-    def record_tavily_attempt(self):
-        with self.lock:
-            self.tavily_requests += 1
-
-    def record_tavily_usage(self, credits):
-        if not isinstance(credits, int) or credits < 0:
-            return
-        with self.lock:
-            self.tavily_usage_records += 1
-            self.tavily_credits_reported += credits
-
-    def snapshot(self):
-        with self.lock:
-            return {
-                "generations_reserved": self.generations,
-                "input_tokens_reserved": self.input_reserved,
-                "output_tokens_reserved": self.output_reserved,
-                "model_usage_records": self.model_usage_records,
-                "actual_input_tokens_reported": self.actual_input_tokens,
-                "actual_output_tokens_reported": self.actual_output_tokens,
-                "model_usage_records_missing": max(
-                    self.generations - self.model_usage_records, 0
-                ),
-                "tavily_requests": self.tavily_requests,
-                "tavily_credits_reported": self.tavily_credits_reported,
-                "tavily_usage_records_missing": max(
-                    self.tavily_requests - self.tavily_usage_records, 0
-                ),
-            }
+    """Raised to end a run early: cancelled, revoked, lease lost, timed out or out of budget."""
 
 
 def normalize_report(content):
+    """Final AI message -> Markdown text (Bedrock may return a list of content blocks)."""
     if isinstance(content, str):
         result = content
     else:
@@ -160,6 +92,7 @@ class FencedCheckpointer(BaseCheckpointSaver):
 
 @contextmanager
 def checkpoints(settings):
+    """LangGraph checkpoint store: PostgreSQL in AWS, a SQLite file locally."""
     if settings.database_url.startswith("postgresql"):
         from langgraph.checkpoint.postgres import PostgresSaver
 
@@ -182,6 +115,11 @@ def initialize_checkpoints(settings):
 
 
 class RunTools:
+    """The agent's tools plus the per-run safety checks they share.
+
+    The tool methods' docstrings are what the model sees as tool descriptions.
+    """
+
     def __init__(self, run_id, factory, settings, usage_collector=None):
         self.run_id, self.factory, self.settings = run_id, factory, settings
         self.usage_collector = usage_collector
@@ -206,6 +144,7 @@ class RunTools:
                 )
 
     def check(self, session=None):
+        """Raise RunStopped unless this run may continue; called before every step."""
         if session is None:
             with self.factory() as own_session:
                 return self.check(own_session)
@@ -234,6 +173,7 @@ class RunTools:
             add_event(session, self.run_id, kind, data)
 
     def reserve_search(self):
+        """Count a Tavily request against the per-run limit (stored as an event)."""
         with self.lock:
             with self.factory.begin() as session:
                 from .api import serialize
@@ -383,6 +323,8 @@ class RunTools:
 
 
 class RunGuard(AgentMiddleware):
+    """Deep Agents middleware: run `RunTools.check` before each model/tool call."""
+
     def __init__(self, tools):
         self.run_tools = tools
 
@@ -400,6 +342,10 @@ class RunGuard(AgentMiddleware):
 
 
 def execute_research(run_id, session_factory, settings, *, model_budget=None):
+    """Run (or resume) one research request and return the Markdown report.
+
+    `model_budget` is only passed by live evaluations (see eval_budget.py).
+    """
     tools = RunTools(run_id, session_factory, settings, usage_collector=model_budget)
     tools.check()
     with session_factory() as session:
@@ -420,7 +366,6 @@ def execute_research(run_id, session_factory, settings, *, model_budget=None):
                 budget -= len(json.dumps(content, ensure_ascii=False).encode("utf-8"))
     model = create_model(
         settings,
-        tools.user_id,
         max_output_tokens=(
             model_budget.output_tokens_per_generation if model_budget is not None else None
         ),
@@ -482,6 +427,9 @@ def execute_research(run_id, session_factory, settings, *, model_budget=None):
                 "recursion_limit": 80,
                 "callbacks": [callback],
             }
+            # Resume logic: if a previous attempt of this run already finished, return
+            # its report; if it stopped mid-graph, continue from the checkpoint (inputs
+            # None); otherwise start fresh with the user's question.
             snapshot = agent.get_state(config)
             previous_messages = snapshot.values.get("messages", [])
             prompt_id = f"run:{run_id}"

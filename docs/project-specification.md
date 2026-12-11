@@ -22,9 +22,8 @@ Use Tavily free credits through a replaceable adapter. Do not enable paid upgrad
 
 Staging and production use Amazon Bedrock Nova Pro; local real-model runs default to the cheaper Nova Lite. Both use Amazon Bedrock
 through `ChatBedrockConverse` with an explicitly configured model ID; fake
-providers are for offline tests only and there is no silent paid fallback. The
-model factory also supports an OpenAI-compatible vLLM endpoint for future
-self-hosting (ADR-0012).
+providers are for offline tests only and there is no silent paid fallback
+(ADR-0012, ADR-0013).
 
 ## AWS architecture and environments
 
@@ -33,8 +32,10 @@ each one Terraform root (`infra/aws`) with its own state, Cognito pool, buckets
 and database. One two-AZ VPC; a single EKS CPU node in public subnets (no NAT);
 private single-AZ RDS PostgreSQL/pgvector with separate application and Langfuse
 databases/users; private S3 for documents and Langfuse events; SQS with a
-dead-letter queue; Pod Identity roles per workload. An ALB with ACM/Route 53
-exposes only the web app; the API, Langfuse and data services stay private.
+dead-letter queue; Pod Identity roles per workload. An ALB with ACM exposes
+only the web app; the API, Langfuse and data services stay private. Each
+environment owns its Route 53 zone, created on deploy and deleted on destroy
+(ADR-0013).
 Nothing here is highly available.
 
 ## Observability and evaluation

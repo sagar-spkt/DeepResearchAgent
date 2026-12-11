@@ -1,3 +1,9 @@
+"""Stores uploaded originals: S3 in AWS (SSE encrypted), a local folder in development.
+
+Keys look like `<user id>/<document id>/original`; local paths are checked so a
+key can never escape the storage root.
+"""
+
 from pathlib import PurePosixPath
 
 

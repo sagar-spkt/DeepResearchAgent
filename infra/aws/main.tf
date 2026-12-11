@@ -39,11 +39,12 @@ variable "environment" {
 
 variable "app_host" {
   type        = string
-  description = "Public HTTPS hostname of the application, inside the Route 53 zone."
+  description = "Public HTTPS hostname. The environment creates a Route 53 zone with this name."
 }
 
-variable "route53_zone_name" {
-  type = string
+variable "delegation_set_id" {
+  type        = string
+  description = "Reusable delegation set from infra/ci, so the zone always gets the nameservers Cloudflare delegates to."
 }
 
 variable "availability_zones" {
@@ -86,9 +87,13 @@ variable "admin_principal_arns" {
 
 data "aws_caller_identity" "current" {}
 
-data "aws_route53_zone" "main" {
-  name         = var.route53_zone_name
-  private_zone = false
+# The environment owns its DNS zone: created on deploy, deleted on destroy (a
+# hosted zone costs $0.50/month while it exists). force_destroy also removes the
+# ALB alias record that scripts/deploy.sh adds outside Terraform.
+resource "aws_route53_zone" "main" {
+  name              = var.app_host
+  delegation_set_id = var.delegation_set_id
+  force_destroy     = true
 }
 
 locals {

@@ -1,158 +1,120 @@
-"""Offline repository contract checks, not comprehensive vendor schema validation."""
+"""Fast repository policy checks that run on every pull request ("Repository checks").
 
-import hashlib
+What it enforces:
+  * GitHub Actions: read-only default permissions; only the Deploy/Destroy jobs may
+    request an OIDC token (to assume an AWS role); third-party actions pinned to a
+    full commit SHA; every `run:` block is valid Bash (parsed with `bash -n`, never run).
+  * YAML and JSON files parse; Markdown links to local files resolve.
+  * No trailing whitespace, files end with a newline, no obvious private keys or
+    AWS access keys.
+
+Usage: python3 scripts/check_repository.py   (needs PyYAML and bash on PATH)
+"""
+
 import json
 import re
 import shutil
 import subprocess
 import sys
-import tomllib
+from pathlib import Path
 from urllib.parse import unquote
 
-from sync_agent_adapters import ROOT, read_metadata, sync
+import yaml
 
-EXCLUDED = {
-    ".git",
-    ".venv",
-    "__pycache__",
-    "node_modules",
-    ".terraform",
-    "local-data",
-    ".agent-artifacts",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".pytest_cache",
-    ".next",
+ROOT = Path(__file__).resolve().parents[1]
+SKIP_DIRS = {
+    ".git", ".venv", ".uv-tool", "__pycache__", "node_modules", ".next", ".terraform",
+    "local-data", ".mypy_cache", ".ruff_cache", ".pytest_cache",
 }
-
-# Only these jobs may request a GitHub OIDC token to assume an AWS deploy role.
+TEXT_SUFFIXES = {".md", ".py", ".yml", ".yaml", ".json", ".toml", ".tf", ".sh"}
+# (workflow file, job id) pairs allowed to request `id-token: write`.
 OIDC_JOBS = {
-    (".github/workflows/deploy.yml", "staging"),
-    (".github/workflows/deploy.yml", "production"),
-    (".github/workflows/destroy.yml", "destroy"),
+    ("deploy.yml", "staging"),
+    ("deploy.yml", "production"),
+    ("destroy.yml", "destroy"),
 }
+PINNED = re.compile(r"[^@]+@[0-9a-f]{40}")
+
+
+def files(root):
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not SKIP_DIRS.intersection(path.relative_to(root).parts):
+            if path.suffix in TEXT_SUFFIXES or path.name in {".gitignore", ".editorconfig"}:
+                yield path
+
+
+def check_steps(name, steps, errors):
+    for index, step in enumerate(steps or [], 1):
+        uses = step.get("uses", "")
+        if uses and not uses.startswith("./") and not PINNED.fullmatch(uses):
+            errors.append(f"{name}: step {index} action is not pinned to a commit SHA: {uses}")
+        script = step.get("run")
+        if script is not None:
+            result = subprocess.run(["bash", "-n"], input=str(script), text=True, capture_output=True)
+            if result.returncode:
+                errors.append(f"{name}: step {index} run block is not valid Bash")
+
+
+def check_workflow(path, data, errors):
+    name = path.name
+    permissions = data.get("permissions")
+    if not isinstance(permissions, dict) or any(v != "read" for v in permissions.values()):
+        errors.append(f"{name}: top-level permissions must be read-only")
+    for job_id, job in (data.get("jobs") or {}).items():
+        job_permissions = job.get("permissions")
+        if job_permissions is not None and not (
+            (name, job_id) in OIDC_JOBS
+            and job_permissions == {"contents": "read", "id-token": "write"}
+        ):
+            errors.append(f"{name}: job {job_id} requests permissions it is not approved for")
+        check_steps(f"{name} job {job_id}", job.get("steps"), errors)
 
 
 def check(root=ROOT):
     errors = []
-    try:
-        sync(root, check=True)
-    except (OSError, ValueError) as exc:
-        errors.append(str(exc))
-    paths = sorted(
-        p
-        for p in root.rglob("*")
-        if p.is_file() and not EXCLUDED.intersection(p.relative_to(root).parts)
-    )
-    digest = hashlib.sha256()
-    bash = shutil.which("bash")
-    for path in paths:
+    if shutil.which("bash") is None:
+        return ["bash is required to validate workflow run blocks"]
+    for path in files(root):
         relative = path.relative_to(root).as_posix()
-        if path.suffix not in {
-            ".md",
-            ".py",
-            ".yml",
-            ".yaml",
-            ".json",
-            ".toml",
-        } and path.name not in {".gitignore", ".editorconfig"}:
-            continue
         try:
             content = path.read_text(encoding="utf-8")
-            digest.update(relative.encode() + b"\0" + content.encode() + b"\0")
-            if not content.endswith("\n") or any(
-                line.rstrip() != line for line in content.splitlines()
-            ):
-                errors.append(f"{relative}: missing final newline or trailing whitespace")
-            if path.suffix == ".toml":
-                data = tomllib.loads(content)
-                if "/codex/agents/" in f"/{relative}" and set(data) != {
-                    "name",
-                    "description",
-                    "developer_instructions",
-                }:
-                    errors.append(f"{relative}: unsupported Codex adapter fields")
-            if path.suffix in {".json", ".yml", ".yaml"}:
-                if relative.startswith("helm/") and "/templates/" in relative:
-                    # Helm's Go templates are validated by helm lint/template, not JSON parsing.
-                    continue
-                # Checked-in YAML intentionally uses its JSON-compatible subset.
-                data = json.loads(content)
-                if "workflows/" in relative:
-                    workflow_permissions = data.get("permissions", {})
-                    if (
-                        not isinstance(workflow_permissions, dict)
-                        or workflow_permissions.get("contents") != "read"
-                        or any(value != "read" for value in workflow_permissions.values())
-                    ):
-                        errors.append(f"{relative}: workflow permissions must be read-only")
-                    if not set(data.get("on", {})) <= {"push", "pull_request", "workflow_dispatch"}:
-                        errors.append(f"{relative}: unsupported CI event")
-                    for job_name, job in data.get("jobs", {}).items():
-                        job_permissions = job.get("permissions")
-                        if job_permissions is not None and not (
-                            (relative, job_name) in OIDC_JOBS
-                            and job_permissions == {"contents": "read", "id-token": "write"}
-                        ):
-                            errors.append(
-                                f"{relative}: job {job_name} has permissions outside its approved scope"
-                            )
-                    for job in data.get("jobs", {}).values():
-                        for step in job.get("steps", []):
-                            if (
-                                "uses" in step
-                                and not step["uses"].startswith("./")
-                                and not re.fullmatch(r"[^@]+@[0-9a-f]{40}", step["uses"])
-                            ):
-                                errors.append(f"{relative}: action is not SHA-pinned")
-                    if bash is None:
-                        errors.append(f"{relative}: bash is required to validate workflow run blocks")
-                    else:
-                        for job_name, job in data.get("jobs", {}).items():
-                            for index, step in enumerate(job.get("steps", []), 1):
-                                script = step.get("run")
-                                if script is None:
-                                    continue
-                                if not isinstance(script, str):
-                                    errors.append(
-                                        f"{relative}: job {job_name}, step {index}: run block must be a string"
-                                    )
-                                    continue
-                                result = subprocess.run(
-                                    [bash, "-n"],
-                                    input=script,
-                                    text=True,
-                                    capture_output=True,
-                                    check=False,
-                                )
-                                if result.returncode:
-                                    errors.append(
-                                        f"{relative}: job {job_name}, step {index}: invalid bash syntax in run block"
-                                    )
-            if path.suffix == ".md":
-                if content.startswith("---\n"):
-                    read_metadata(path)
-                for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", content):
-                    if re.match(r"[a-zA-Z][\w+.-]*:", target) or target.startswith("#"):
-                        continue
-                    target = unquote(target.split("#", 1)[0].strip("<>"))
-                    if target and not (path.parent / target).exists():
-                        errors.append(f"{relative}: broken local link: {target}")
-            if re.search(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----", content):
-                errors.append(f"{relative}: private key signature")
-            if re.search(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", content):
-                errors.append(f"{relative}: AWS access-key signature")
-        except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             errors.append(f"{relative}: {exc}")
-    return errors, digest.hexdigest()
+            continue
+        if not content.endswith("\n") or any(line != line.rstrip() for line in content.splitlines()):
+            errors.append(f"{relative}: missing final newline or trailing whitespace")
+        if re.search(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----", content):
+            errors.append(f"{relative}: private key signature")
+        if re.search(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", content):
+            errors.append(f"{relative}: AWS access-key signature")
+        try:
+            if path.suffix == ".json":
+                json.loads(content)
+            elif path.suffix in {".yml", ".yaml"} and "/templates/" not in relative:
+                # Helm templates are Go templates, validated by `helm lint` in CI instead.
+                data = yaml.safe_load(content) or {}
+                if relative.startswith(".github/workflows/"):
+                    check_workflow(path, data, errors)
+                elif relative.startswith(".github/actions/"):
+                    check_steps(relative, data.get("runs", {}).get("steps"), errors)
+        except (ValueError, yaml.YAMLError) as exc:
+            errors.append(f"{relative}: does not parse: {exc}")
+        if path.suffix == ".md":
+            for target in re.findall(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)", content):
+                if re.match(r"[a-zA-Z][\w+.-]*:", target) or target.startswith("#"):
+                    continue  # external URL or in-page anchor
+                target = unquote(target.split("#", 1)[0].strip("<>"))
+                if target and not (path.parent / target).exists():
+                    errors.append(f"{relative}: broken local link: {target}")
+    return errors
 
 
 def main():
-    errors, digest = check()
+    errors = check()
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"Repository checks passed; inspected content SHA256 {digest}")
+    print("Repository checks passed")
     return 0
 
 

@@ -1,3 +1,15 @@
+"""SQLAlchemy tables. Every user-owned row carries `user_id` for authorization.
+
+users          identity (Cognito subject), role, approval
+conversations  -> messages (chat history shown in the UI)
+               -> runs (one research request; status, lease, result)
+                  -> events (append-only progress log streamed to the browser)
+documents      uploaded file metadata -> chunks (text + embedding)
+attachments    which documents a conversation may search
+memories       facts the user explicitly asked the agent to remember
+worker_locks   single row used as a global lock / worker lease (see api.serialize)
+"""
+
 from datetime import datetime, timezone
 from uuid import uuid4
 

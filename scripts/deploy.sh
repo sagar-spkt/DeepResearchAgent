@@ -2,6 +2,17 @@
 # Provision (or update) one environment and deploy the current commit to it.
 # Run by .github/workflows/deploy.yml with AWS credentials for the environment's
 # deploy role. Usage: scripts/deploy.sh <staging|production>
+#
+# Steps (each is idempotent, so re-running after a failure is safe):
+#   1. terraform apply           AWS resources, incl. the Route 53 zone and ACM cert
+#   2. build and push images     backend (with baked-in embedding model) and web, to ECR
+#   3. Kubernetes Secrets        rendered from Terraform outputs (scripts/render_k8s_secrets.py)
+#   4. AWS Load Balancer Ctrl    turns the Ingress into an ALB
+#   5. helm research             DB bootstrap + migration hook jobs, then api/worker/web
+#   6. helm observability        Langfuse, ClickHouse, Valkey; register Nova prices
+#   7. DNS                       A alias record <app host> -> ALB
+#   8. bootstrap owner           promote BOOTSTRAP_OWNER_EMAIL once they have signed up
+#   9. smoke tests               API ready, real Bedrock call, Langfuse, HTTPS, HTTP->HTTPS
 set -euo pipefail
 
 ENVIRONMENT="${1:?usage: deploy.sh <staging|production>}"

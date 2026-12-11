@@ -1,6 +1,6 @@
 # ADR-0001: Explicit local and cloud execution boundaries
 
-- Status: accepted
+- Status: accepted; the vLLM adapter was later removed (ADR-0013)
 - Date: 2026-11-13
 
 ## Context

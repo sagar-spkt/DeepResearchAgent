@@ -7,7 +7,7 @@ output "vpc_id" {
 }
 
 output "route53_zone_id" {
-  value = data.aws_route53_zone.main.zone_id
+  value = aws_route53_zone.main.zone_id
 }
 
 output "certificate_arn" {

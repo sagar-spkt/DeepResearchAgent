@@ -82,3 +82,20 @@ resource "aws_iam_role_policy_attachment" "deploy" {
 output "deploy_role_arns" {
   value = { for k, v in aws_iam_role.deploy : k => v.arn }
 }
+
+# A fixed set of four Route 53 nameservers, kept between deploys (it is free).
+# Each environment's Terraform creates its hosted zone on this set and deletes
+# it on destroy, so a destroyed environment pays nothing for DNS, yet the NS
+# records at the parent domain's DNS provider (Cloudflare) never need to change.
+resource "aws_route53_delegation_set" "environments" {
+  reference_name = "deepresearch"
+}
+
+output "delegation_set_id" {
+  value = aws_route53_delegation_set.environments.id
+}
+
+output "delegation_set_name_servers" {
+  description = "Add these as NS records for each environment hostname at the parent domain's DNS provider."
+  value       = aws_route53_delegation_set.environments.name_servers
+}

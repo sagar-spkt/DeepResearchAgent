@@ -1,3 +1,9 @@
+"""Database engine, schema migration and the run-event helper.
+
+Works with SQLite (local/tests) and PostgreSQL (AWS). On PostgreSQL the migration
+also adds a pgvector column plus an HNSW index for document embeddings.
+"""
+
 from pathlib import Path
 
 from sqlalchemy import create_engine, event, select, text

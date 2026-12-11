@@ -1,4 +1,11 @@
-"""Explicit model adapters. Fake mode exercises the real tool-calling harness."""
+"""Creates the chat model the agent uses.
+
+* ``bedrock``: Amazon Bedrock through LangChain's ``ChatBedrockConverse`` (Nova Pro
+  in AWS, Nova Lite locally). Credentials come from the AWS SDK chain: an AWS
+  profile locally, EKS Pod Identity in the cluster.
+* ``fake``: ``OfflineResearchModel``, a deterministic stand-in that drives the
+  real Deep Agents tool-calling loop in tests without any network or cost.
+"""
 
 import os
 from uuid import uuid4
@@ -19,6 +26,8 @@ class OfflineResearchModel(BaseChatModel):
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        # Script: user question -> call retrieve_documents -> echo the tool result as
+        # the "report". Summarization requests get a canned summary.
         summary_request = any(
             "<messages>" in str(message.content) and "summar" in str(message.content).lower()
             for message in messages
@@ -54,13 +63,14 @@ class OfflineResearchModel(BaseChatModel):
 
 def create_model(
     settings,
-    user_id,
     *,
     max_output_tokens=None,
     max_retries=None,
     rate_limiter=None,
     cache=None,
 ):
+    """Return a LangChain chat model. The keyword arguments are used by live evaluations
+    to cap output, disable retries/caching and enforce a token budget (eval_budget.py)."""
     # LangChain has a transitive OSS LangSmith client, but tracing stays local/self-hosted.
     os.environ["LANGSMITH_TRACING"] = "false"
     os.environ["LANGCHAIN_TRACING_V2"] = "false"
@@ -74,25 +84,6 @@ def create_model(
         if settings.environment != "local":
             raise ValueError("Fake inference is restricted to local mode")
         return OfflineResearchModel(profile=profile)
-    if settings.model_provider == "vllm":
-        from hashlib import sha256
-
-        from langchain_openai import ChatOpenAI
-
-        return ChatOpenAI(
-            model=settings.vllm_model,
-            base_url=settings.vllm_base_url,
-            api_key=settings.vllm_api_key,
-            temperature=0.2,
-            max_tokens=output_limit,
-            timeout=60,
-            max_retries=1 if max_retries is None else max_retries,
-            rate_limiter=rate_limiter,
-            cache=cache,
-            use_responses_api=False,
-            profile=profile,
-            extra_body={"cache_salt": sha256(user_id.encode()).hexdigest()},
-        )
     if settings.model_provider == "bedrock":
         if not settings.bedrock_model_id:
             raise ValueError("An explicit Bedrock model ID is required")
