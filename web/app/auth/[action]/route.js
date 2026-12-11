@@ -1,3 +1,6 @@
+// /auth/login, /auth/signup, /auth/callback, /auth/logout: Cognito OAuth code flow with PKCE.
+// On callback the code is exchanged server-side and the access token is stored encrypted
+// in an HttpOnly cookie (see lib/auth.mjs).
 import {NextResponse} from 'next/server';
 import {cookies} from 'next/headers';
 import {configuration, logoutUrl, cookieAttributes, sessionCookieHeaders, pkce, seal, unseal, stateMatches, FLOW_COOKIE} from '../../../lib/auth.mjs';

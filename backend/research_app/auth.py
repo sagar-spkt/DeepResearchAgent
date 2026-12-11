@@ -1,3 +1,15 @@
+"""Who is calling? FastAPI dependencies that turn a request into a `User` row.
+
+* Cloud: verify the Cognito *access token* (RS256 signature against the pool's
+  JWKS, issuer, expiry, token_use=access, client_id). The token's `sub` is the
+  user ID. New users are created unapproved with role "user".
+* Local: trust the `X-Dev-User` header. Only possible when ENVIRONMENT=local;
+  the settings validator makes that impossible in AWS.
+
+Roles and approval live in our database, never in token claims, so an admin
+can revoke access instantly and the next request is refused.
+"""
+
 import hashlib
 from functools import lru_cache
 
@@ -70,6 +82,7 @@ def current_user(
 
 
 def approved_user(user: User = Depends(current_user)):
+    """Research costs money, so starting runs requires admin approval."""
     if not user.approved:
         raise HTTPException(403, "Administrator approval is required for research")
     return user

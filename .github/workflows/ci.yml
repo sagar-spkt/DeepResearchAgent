@@ -1,0 +1,187 @@
+# Pull-request checks. None of these jobs needs cloud credentials or paid APIs:
+# the backend tests use fake model/embedding providers.
+#
+# The job *names* are the required status checks of the `main` ruleset, so
+# rename them only together with the ruleset.
+name: CI
+
+on:
+  pull_request: {}
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  repository:
+    name: Repository checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install PyYAML for the checker (hash-pinned, same version as uv.lock)
+        run: |
+          echo "pyyaml==6.0.3 --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc" > "$RUNNER_TEMP/req.txt"
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/req.txt"
+      - name: Workflow policy, Markdown links, whitespace and secret signatures
+        run: python3 scripts/check_repository.py
+      - name: Deployment script tests
+        run: python3 -m unittest discover -s tests -v
+
+  backend:
+    name: Backend behavior
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install locked dependencies with uv
+        run: |
+          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
+          python3 -m venv .uv-tool
+          .uv-tool/bin/python -m pip install --disable-pip-version-check uv==0.12.5
+          .uv-tool/bin/uv sync --locked --group dev --group build --extra bedrock
+      - name: Lint and types
+        run: |
+          .venv/bin/ruff check backend scripts tests
+          .venv/bin/mypy backend/research_app --no-incremental
+      - name: Unit and integration tests
+        run: .venv/bin/python -m pytest backend/tests -q
+      - name: Offline evaluation harness (20 cases, fake model)
+        run: .venv/bin/python scripts/run_evals.py --output local-data/evals/offline.json
+
+  frontend:
+    name: Frontend behavior
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: |
+          node --test web/tests/*.test.mjs
+          npm --prefix web run check
+
+  frontend-build:
+    name: Frontend reproducible build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: |
+          npm --prefix web ci --ignore-scripts
+          npm --prefix web run build
+
+  container-security:
+    name: Container scans and SBOMs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.76.2
+      - name: Build the application images
+        run: |
+          mkdir -p local-data/ci-artifacts
+          docker build --platform linux/amd64 --target runtime --tag deepresearch-backend:ci --file Dockerfile.backend .
+          docker build --platform linux/amd64 --target embeddings --build-arg EMBEDDING_REVISION=5c38ec7c405ec4b44b94cc5a9bb96e735b38267a --tag deepresearch-embeddings:ci --file Dockerfile.backend .
+          docker build --platform linux/amd64 --tag deepresearch-web:ci --file web/Dockerfile web
+      - name: Check the embedding model is baked into the image (no network)
+        run: docker run --rm --network none --entrypoint python deepresearch-embeddings:ci -c "from pathlib import Path; p=Path('/opt/models/bge-small-en-v1.5/README.md'); assert p.is_file() and p.stat().st_size > 0"
+      # Reports and SBOMs are kept as artifacts. The build fails on any Critical
+      # vulnerability, or on a High one that already has a fix.
+      - name: Scan and create SBOMs
+        run: |
+          set -eu
+          for image in deepresearch-backend:ci deepresearch-embeddings:ci deepresearch-web:ci; do
+            name=${image%:ci}
+            trivy image --scanners vuln,license --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --format json --output "local-data/ci-artifacts/${name}-trivy.json" "$image"
+            trivy image --format cyclonedx --output "local-data/ci-artifacts/${name}-sbom.cdx.json" "$image"
+            trivy image --scanners vuln --severity CRITICAL --exit-code 1 "$image"
+            trivy image --scanners vuln --ignore-unfixed --severity HIGH --exit-code 1 "$image"
+          done
+      - name: Upload scan reports and SBOMs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-security-${{ github.run_id }}-${{ github.run_attempt }}
+          path: local-data/ci-artifacts/
+          if-no-files-found: warn
+          retention-days: 90
+
+  terraform:
+    name: Terraform format and validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive infra
+      - name: Validate both roots (no backend, no AWS credentials)
+        run: |
+          set -eu
+          for root in infra/ci infra/aws; do
+            terraform -chdir="$root" init -backend=false -input=false -lockfile=readonly
+            terraform -chdir="$root" validate -no-color
+          done
+
+  helm:
+    name: Helm schema and render checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.22.1
+      - name: Lint and render the project charts
+        run: |
+          set -eu
+          image=example.invalid/deepresearch-validation@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          app="--kube-version 1.37.0 --set-string backendImage=$image --set-string webImage=$image"
+          obs="--kube-version 1.37.0 --set environment=staging --set-string webImage=$image --set-string workerImage=$image --set-string clickhouseImage=$image --set-string valkeyImage=$image"
+          helm lint helm/research $app
+          helm template ci helm/research --namespace research $app > /dev/null
+          helm lint helm/observability $obs
+          helm template ci helm/observability --namespace research $obs > /dev/null
+      - name: Verify, lint and render the pinned AWS Load Balancer Controller chart
+        run: |
+          set -eu
+          helm pull aws-load-balancer-controller --repo https://aws.github.io/eks-charts --version 1.14.1 --destination "$RUNNER_TEMP"
+          archive="$RUNNER_TEMP/aws-load-balancer-controller-1.14.1.tgz"
+          echo "5b9f5bf3d7295d0c61eda2a7aea8c7f3369d51eca406c3dc032b84eacc3893d3  $archive" | sha256sum -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          chart="$RUNNER_TEMP/aws-load-balancer-controller"
+          values="--kube-version 1.37.0 --set clusterName=deepresearch-ci --set region=us-east-1 --set vpcId=vpc-00000000 --set serviceAccount.create=false --set serviceAccount.name=aws-load-balancer-controller --set-string image.tag=v2.14.1@sha256:13abee6e31c2f25ee91f9ae91aabe4f5bcaf6a70eccd372b36835786d2e0813e"
+          helm lint "$chart" $values
+          helm template aws-load-balancer-controller "$chart" --namespace kube-system $values > /dev/null

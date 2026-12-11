@@ -1,4 +1,10 @@
-"""Create the staging application and observability PostgreSQL roles safely."""
+"""Create the PostgreSQL roles and databases on a fresh RDS instance.
+
+Run once per deploy as a Helm pre-install/upgrade Job (helm/research/templates/
+bootstrap.yaml) with the RDS master password. Creates two least-privilege
+logins, `research_app` (application) and `langfuse_app` (Langfuse), each owning
+its own database, and enables pgvector. Safe to re-run: it only converges.
+"""
 
 from __future__ import annotations
 
@@ -51,7 +57,7 @@ def main() -> None:
             cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
             cursor.execute("GRANT USAGE, CREATE ON SCHEMA public TO research_app")
 
-    print("Staging database roles and vector extension are ready.")
+    print("Database roles and vector extension are ready.")
 
 
 def _ensure_role(cursor: psycopg.Cursor, name: str, password: str) -> None:

@@ -43,7 +43,7 @@ def test_runtime_settings_require_real_providers_unless_offline_is_explicit(monk
         Settings()
 
     with pytest.raises(ValueError, match="EMBEDDING_MODEL must be explicitly configured"):
-        Settings(model_provider="vllm", vllm_base_url="http://inference/v1", vllm_api_key="test")
+        Settings(model_provider="bedrock", bedrock_model_id="amazon.nova-lite-v1:0")
 
     offline = Settings(model_provider="fake", embedding_provider="fake")
     assert (offline.model_provider, offline.embedding_provider) == ("fake", "fake")
@@ -205,11 +205,11 @@ def test_memory_requires_explicit_api_action_and_revocation_live(service):
     assert (
         client.patch(f"/api/admin/users/{owner['id']}", json={"approved": False}).status_code == 403
     )
-    assert client.get("/api/admin/observability/").status_code == 503
     client.headers["X-Dev-User"] = "demo@example.test"
     client.patch(f"/api/admin/users/{admin['id']}", json={"approved": False})
     client.headers["X-Dev-User"] = "admin@example.test"
-    assert client.get("/api/admin/observability/").status_code == 403
+    # Revoking approval removes admin rights on the very next request.
+    assert client.get("/api/admin/users").status_code == 403
     assert client.get("/api/memories").json() == []
     memory = client.post("/api/memories", json={"content": "Remember short reports"}).json()
     assert (
@@ -268,9 +268,8 @@ def test_cognito_access_token_validation_ignores_dev_header(service, monkeypatch
     settings = Settings(
         environment="staging",
         database_url="postgresql+psycopg://unused",
-        model_provider="vllm",
-        vllm_base_url="http://inference/v1",
-        vllm_api_key="test-secret",
+        model_provider="bedrock",
+        bedrock_model_id="amazon.nova-pro-v1:0",
         embedding_model="/models/bge-small-en-v1.5",
         cognito_issuer="https://cognito-idp.us-east-1.amazonaws.com/test",
         cognito_client_id="client",
@@ -452,7 +451,7 @@ def test_upload_aggregate_limit_and_preparser_body_limit(service):
     assert response.status_code == 413
 
 
-def test_admin_trace_view_revocation_and_console_fail_closed(service, monkeypatch):
+def test_admin_trace_view_hides_content_and_rechecks_role(service, monkeypatch):
     import httpx
 
     client, factory, settings = service
@@ -487,7 +486,6 @@ def test_admin_trace_view_revocation_and_console_fail_closed(service, monkeypatc
     response = client.get("/api/admin/traces")
     assert response.status_code == 200, response.text
     assert "private prompt" not in response.text
-    assert client.get("/api/admin/observability/").status_code == 503
     client.headers["X-Dev-User"] = "pending@example.test"
     pending = client.get("/api/me").json()
     client.headers["X-Dev-User"] = "demo@example.test"
@@ -513,30 +511,14 @@ def test_dense_prompt_is_rejected_before_queue_admission(service):
     assert "UTF-8" in response.text
 
 
-def test_console_auth_request_rechecks_admin_access(service):
-    client, _, _ = service
-    assert client.get("/api/admin/access").status_code == 204
-    client.headers["X-Dev-User"] = "pending-console@example.test"
-    pending = client.get("/api/me").json()
-    assert client.get("/api/admin/access").status_code == 403
-    client.headers["X-Dev-User"] = "demo@example.test"
-    client.patch(f"/api/admin/users/{pending['id']}", json={"approved": True, "role": "admin"})
-    client.headers["X-Dev-User"] = "pending-console@example.test"
-    assert client.get("/api/admin/access").status_code == 204
-    client.headers["X-Dev-User"] = "demo@example.test"
-    client.patch(f"/api/admin/users/{pending['id']}", json={"role": "user"})
-    client.headers["X-Dev-User"] = "pending-console@example.test"
-    assert client.get("/api/admin/access").status_code == 403
-
-
 def test_real_models_get_a_large_context_window_before_summarizing():
     from research_app.model_factory import create_model
 
     bedrock = Settings(model_provider="bedrock", bedrock_model_id="amazon.nova-pro-v1:0", embedding_provider="fake")
-    assert create_model(bedrock, "user").profile["max_input_tokens"] == 64_000
+    assert create_model(bedrock).profile["max_input_tokens"] == 64_000
     custom = Settings(model_provider="bedrock", bedrock_model_id="amazon.nova-pro-v1:0", embedding_provider="fake", model_context_tokens=120_000)
-    assert create_model(custom, "user").profile["max_input_tokens"] == 120_000
+    assert create_model(custom).profile["max_input_tokens"] == 120_000
     offline = Settings(model_provider="fake", embedding_provider="fake")
-    assert create_model(offline, "user").profile["max_input_tokens"] == 16384
+    assert create_model(offline).profile["max_input_tokens"] == 16384
     with pytest.raises(ValueError):
         Settings(model_provider="fake", embedding_provider="fake", model_context_tokens=100)

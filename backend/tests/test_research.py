@@ -5,6 +5,7 @@ import httpx
 import pytest
 from research_app.config import Settings
 from research_app.db import create_session_factory, migrate
+from research_app.eval_budget import ModelGenerationBudget
 from research_app.models import (
     Attachment,
     Chunk,
@@ -18,7 +19,6 @@ from research_app.models import (
 )
 from research_app.observability import MAX_FIELD_CHARS, LangfuseCallback
 from research_app.research import (
-    ModelGenerationBudget,
     RunStopped,
     RunTools,
     checkpoints,

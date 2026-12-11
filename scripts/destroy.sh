@@ -9,9 +9,6 @@ case "$ENVIRONMENT" in staging|production) ;; *) echo "unknown environment" >&2;
 
 CLUSTER="deepresearch-$ENVIRONMENT"
 NAMESPACE=research
-TFVARS="infra/aws/env/$ENVIRONMENT.tfvars"
-APP_HOST=$(sed -n 's/^app_host *= *"\(.*\)"/\1/p' "$TFVARS")
-ZONE_NAME=$(sed -n 's/^route53_zone_name *= *"\(.*\)"/\1/p' "$TFVARS")
 
 # 1. Remove in-cluster resources that own AWS resources outside Terraform:
 #    the ALB (owned by the Ingress) and EBS volumes (owned by PVCs).
@@ -40,18 +37,8 @@ else
   echo "Cluster $CLUSTER not found; skipping Kubernetes cleanup."
 fi
 
-# 2. Remove the DNS record the deploy workflow created.
-ZONE_ID=$(aws route53 list-hosted-zones-by-name --dns-name "$ZONE_NAME" --query 'HostedZones[0].Id' --output text)
-record=$(aws route53 list-resource-record-sets --hosted-zone-id "$ZONE_ID" \
-  --query "ResourceRecordSets[?Name=='$APP_HOST.' && Type=='A'] | [0]" --output json)
-if [ "$record" != "null" ]; then
-  printf '{"Changes":[{"Action":"DELETE","ResourceRecordSet":%s}]}' "$record" > "${RUNNER_TEMP:-/tmp}/dns-delete.json"
-  aws route53 change-resource-record-sets --hosted-zone-id "$ZONE_ID" \
-    --change-batch "file://${RUNNER_TEMP:-/tmp}/dns-delete.json" >/dev/null
-  echo "Deleted DNS record $APP_HOST"
-fi
-
-# 3. Destroy everything Terraform created.
+# 2. Destroy everything Terraform created, including the environment's DNS zone
+#    (force_destroy also deletes the ALB alias record added by deploy.sh).
 terraform -chdir=infra/aws init -input=false -reconfigure -lockfile=readonly \
   -backend-config="bucket=$TF_STATE_BUCKET" \
   -backend-config="key=deepresearch/$ENVIRONMENT/aws.tfstate"

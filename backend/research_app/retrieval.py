@@ -1,4 +1,14 @@
-"""Owner-scoped hybrid retrieval; local fixtures never download embedding weights."""
+"""Hybrid document search, always scoped to one user's attached documents.
+
+PostgreSQL: rank by pgvector cosine distance minus a small full-text-search bonus
+(ts_rank_cd), so exact keyword matches break ties between similar chunks.
+SQLite (local/tests): a simpler stand-in computed in Python: vector similarity
+plus the fraction of query words found in the chunk, equally weighted.
+
+Embeddings come from BAAI/bge-small-en-v1.5 (384 dimensions, CPU). The model is
+baked into the image at build time and loaded with local_files_only=True, so a
+request can never trigger a download. Tests use a hashed bag-of-words "fake".
+"""
 
 import hashlib
 import math

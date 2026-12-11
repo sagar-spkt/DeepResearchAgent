@@ -1,7 +1,5 @@
-{
-  "apiVersion": "v2",
-  "name": "research",
-  "version": "0.1.0",
-  "description": "Private Deep Agents worker and vLLM with public web/API ingress",
-  "type": "application"
-}
+apiVersion: v2
+name: research
+version: 0.1.0
+description: Deep Research Agent web UI, API and worker, with migration and DB-bootstrap hook jobs and an ALB ingress
+type: application

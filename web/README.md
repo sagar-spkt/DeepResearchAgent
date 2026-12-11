@@ -1,19 +1,40 @@
-# Research Desk frontend
+# Web frontend
 
-Next.js App Router + assistant-ui external-store runtime. User state and access rules are owned by FastAPI; no Assistant Cloud dependency.
+Next.js (App Router) UI built with [assistant-ui](https://www.assistant-ui.com/).
+All data and access rules live in the FastAPI service; this app is a thin,
+security-focused "backend for frontend".
+
+| File | Role |
+| --- | --- |
+| `app/page.jsx` | The single-page UI: conversations and chat, document library, saved memory, admin tab. |
+| `app/api/[...path]/route.js` | Proxies `/api/*` to FastAPI (`API_INTERNAL_URL`), adding the user's identity and rejecting cross-origin writes. |
+| `app/auth/[action]/route.js` | Cognito sign-up/login/callback/logout using the OAuth code flow with PKCE. |
+| `lib/auth.mjs` | Configuration checks, AES-GCM session cookie, PKCE, CSRF origin check. |
+| `lib/sse.mjs` | Server-Sent Events parser with reconnect from the last event ID. |
+| `lib/selection.mjs` | Guards against stale responses overwriting the currently selected conversation. |
 
 ## Run
 
-Copy `.env.example` to `.env.local`, install dependencies, then `npm run dev`. Local real model calls belong to the backend. The frontend defaults to server-side injection of `DEV_USER=demo@example.test` only when both `APP_ENV=local` and `AUTH_MODE=local` are explicitly configured. Use the same identity configured by the backend.
+```sh
+cp .env.example .env.local   # APP_ENV=local, AUTH_MODE=local
+npm ci
+npm run dev                  # http://localhost:3000, expects the API on :8000
+```
 
-For AWS, use `AUTH_MODE=cognito`, `APP_ENV=staging` or `production`, HTTPS `APP_BASE_URL`, `COGNITO_DOMAIN`, `COGNITO_CLIENT_ID`, and a random `AUTH_SESSION_SECRET` of at least 32 characters. Configure a public Cognito client without client secret, OAuth authorization-code flow and openid/email/profile scopes, callback `/auth/callback`. Hosted UI provides signup, verification and password recovery. Token exchange is server-side PKCE with encrypted state cookie; the access token is encrypted in an HttpOnly SameSite=Lax cookie. Sessions expire with the access token; sign in again on expiry. Backend JWT validation remains mandatory. Signing out clears the app session; the Cognito hosted session can remain valid.
+In local mode the server adds `X-Dev-User: demo@example.test` to API calls; it
+refuses to start in that mode outside `APP_ENV=local`.
 
-`API_INTERNAL_URL` is a server-only constant origin for FastAPI (e.g. `http://api:8000`). Every `/api/*` request is proxied server-side. Browser-supplied authorization and development identity headers are discarded. Mutation requests require Origin equal to configured APP_BASE_URL. This is not a replacement for backend authorization. No Cognito client secret or AWS credentials are placed in browser bundles.
+In AWS (`AUTH_MODE=cognito`) it needs an HTTPS `APP_BASE_URL`, `COGNITO_DOMAIN`,
+`COGNITO_CLIENT_ID` and a random `AUTH_SESSION_SECRET` (32+ characters); the
+deploy script provides them through the `research-web-env` Secret. The access
+token is kept encrypted in an HttpOnly, SameSite=Lax cookie and never reaches
+browser JavaScript; the API verifies it again on every request.
 
-Chat renders through assistant-ui. Reports use react-markdown with raw HTML disabled. Original documents and memory CRUD are server-owned. Progress is authenticated SSE with bounded reconnect and replay cursor; conversation detail supplies active_run/latest_run for reload recovery. Documents uploaded while viewing a conversation attach to it; library reuse requires explicit Attach.
+Reports are rendered with react-markdown with raw HTML disabled.
 
-## Verification and limitations
+## Checks
 
-`npm test` executes offline Node behavior tests for local-auth rejection, encrypted sessions, expiration, state, CSRF, upload limits and chunked SSE. `npm run check` syntax-checks standalone library modules. `npm run build` requires dependency installation; browser/API integration and Cognito live flow require a running environment.
-
-Direct dependencies are pinned in package.json. A complete lockfile could not be resolved in the restricted development environment: registry DNS is unavailable and assistant-ui is absent from npm cache. Resolve and commit package-lock.json in a network-enabled environment, use npm ci, and pin Docker base image digests before production release. Dockerfile currently uses npm install and is a development build recipe, not a reproducible release artifact. No claim of successful full build or browser testing is made until those checks run.
+```sh
+npm test         # node --test: session crypto, PKCE, CSRF, cookies, SSE, uploads
+npm run build
+```

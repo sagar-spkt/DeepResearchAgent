@@ -1,6 +1,6 @@
 # ADR-0012: Disposable environments deployed only by GitHub Actions
 
-Status: accepted (2026-11-19). Supersedes ADR-0002 through ADR-0011 (removed from the repository).
+Status: accepted (2026-11-19). Supersedes ADR-0002 through ADR-0011 (removed from the repository). DNS and the vLLM note are amended by ADR-0013.
 
 ## Context
 

@@ -1,3 +1,9 @@
+"""Document ingestion, run by the worker: parse -> chunk -> embed -> store.
+
+PDF (text layer only, no OCR), DOCX, UTF-8 TXT and Markdown. Each chunk keeps a
+locator ("page 3", "section 1") so the agent can cite where text came from.
+"""
+
 import json
 from io import BytesIO
 from xml.etree import ElementTree
@@ -55,6 +61,7 @@ def parse_document(name, data):
 
 
 def chunks(pages, size=1600, overlap=200):
+    """Split each page into ~1600-character windows overlapping by 200 characters."""
     for locator, text in pages:
         text = text.replace("\x00", "")
         for offset in range(0, len(text), size - overlap):
@@ -64,6 +71,7 @@ def chunks(pages, size=1600, overlap=200):
 
 
 def ingest(document_id, factory, settings, lease_owner=None):
+    """Index one document. `lease_owner` fences out a stale worker that lost its lease."""
     with factory() as session:
         document = session.get(Document, document_id)
         if document is None or document.status == "ready":

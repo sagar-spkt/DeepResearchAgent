@@ -1,7 +1,6 @@
 """Embedding artifact metadata stays pinned and available offline."""
 
 import hashlib
-import json
 import os
 import subprocess
 import sys
@@ -120,15 +119,15 @@ class EmbeddingArtifactTests(unittest.TestCase):
         )
 
     def test_application_ci_checks_model_card_in_network_disabled_image(self):
-        workflow = json.loads(
-            (ROOT / ".github/workflows/application-checks.yml").read_text()
-        )
+        import yaml
+
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
         steps = workflow["jobs"]["container-security"]["steps"]
         step = next(
             item
             for item in steps
             if item.get("name")
-            == "Verify the embedding model card in the offline image"
+            == "Check the embedding model is baked into the image (no network)"
         )
         self.assertIn("docker run --rm --network none", step["run"])
         self.assertIn("deepresearch-embeddings:ci", step["run"])

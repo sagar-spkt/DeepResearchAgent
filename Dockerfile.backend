@@ -1,13 +1,29 @@
+# Backend image for the API, the worker and one-off jobs (migrations, owner bootstrap).
+#
+# Targets:
+#   runtime     Python dependencies from uv.lock, without the embedding model.
+#   embeddings  runtime + CPU PyTorch + the pinned BGE embedding model baked in.
+#               This is the image deployed to AWS (see scripts/deploy.sh).
+#
+# Both base images are pinned by digest so builds are reproducible.
+
+# --- Stage 1: install locked Python dependencies into /app/.venv ---------------
 FROM python:3.12-slim-trixie@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS dependencies
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
 WORKDIR /app
-COPY pyproject.toml ./
-COPY uv.lock ./
+COPY pyproject.toml uv.lock ./
 COPY backend ./backend
-COPY scripts/docker_sync.py ./docker_sync.py
+# Optional extras as a comma-separated list, e.g. "bedrock,embeddings" (compose.yaml).
 ARG INSTALL_EXTRAS=""
-RUN python -m pip install --no-cache-dir uv==0.12.5 && python ./docker_sync.py && rm ./docker_sync.py
+# The first sync includes the build backend (the project is built without build
+# isolation); the second installs the project itself non-editably and removes
+# the build-only packages again.
+RUN python -m pip install --no-cache-dir uv==0.12.5 \
+    && extras=$(printf '%s' "$INSTALL_EXTRAS" | tr ',' '\n' | sed '/^$/d; s/^/--extra /' | tr '\n' ' ') \
+    && uv sync --locked --no-dev --group build $extras \
+    && uv sync --locked --no-dev --no-editable $extras
 
+# --- Stage 2: slim runtime image, non-root ------------------------------------
 FROM python:3.12-slim-trixie@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
 RUN apt-get update && apt-get upgrade -y \
@@ -22,6 +38,9 @@ USER research
 EXPOSE 8000
 CMD ["uvicorn", "research_app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
+# --- Stage 3: add embeddings and download the model at build time --------------
+# The model is fetched at a fixed Hugging Face revision and its SHA-256 is
+# verified, so a running container never downloads anything (HF_HUB_OFFLINE=1).
 FROM dependencies AS embedding-dependencies
 USER root
 ARG EMBEDDING_REVISION
@@ -36,6 +55,7 @@ RUN python /app/verify_embedding_model.py --model-dir "/opt/models/models--BAAI-
 ENV SENTENCE_TRANSFORMERS_HOME=/opt/models HF_HUB_OFFLINE=1
 RUN ln -s "/opt/models/models--BAAI--bge-small-en-v1.5/snapshots/${EMBEDDING_REVISION}" /opt/models/bge-small-en-v1.5
 
+# --- Stage 4: final deployable image ------------------------------------------
 FROM runtime AS embeddings
 USER root
 COPY --from=embedding-dependencies /app/.venv /app/.venv

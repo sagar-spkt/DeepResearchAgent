@@ -1,4 +1,20 @@
-"""Durable database leases serialize research; SQS is an optional wakeup signal."""
+"""Background worker: runs research and indexes uploaded documents.
+
+Research runs are a job queue stored in the `runs` table:
+
+1. `claim_run` picks the oldest queued run, marks it running and gives this
+   worker a short *lease* (60 s) on it.
+2. A heartbeat thread keeps renewing the lease while the agent works.
+3. `finish_run` stores the report (or error) and releases the lease.
+
+If the worker crashes, the lease expires and the next `claim_run` requeues the
+run (up to `max_run_attempts`); the agent then resumes from its LangGraph
+checkpoint instead of starting over. Every write checks the lease owner, so a
+worker that lost its lease cannot overwrite the new owner's results.
+
+SQS is only a wake-up hint: the database is the source of truth, so lost or
+duplicate messages are harmless. A second thread indexes uploaded documents.
+"""
 
 import logging
 import threading

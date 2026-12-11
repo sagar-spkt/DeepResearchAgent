@@ -12,8 +12,9 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import PrivateAttr
 from research_app.config import Settings
+from research_app.eval_budget import ModelGenerationBudget
 from research_app.model_factory import create_model
-from research_app.research import ModelGenerationBudget, RunStopped
+from research_app.research import RunStopped
 
 from scripts.run_evals import (
     EVAL_SUITE_VERSION,
@@ -200,7 +201,6 @@ def test_bedrock_evaluation_client_is_limited_to_one_total_attempt(monkeypatch):
     )
     create_model(
         settings,
-        "evaluation-user",
         max_output_tokens=100,
         max_retries=0,
         rate_limiter=limiter,

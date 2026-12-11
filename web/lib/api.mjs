@@ -16,10 +16,3 @@ export function validateUpload(file) {
   return null;
 }
 
-export function safeConsoleUrl(value, applicationUrl) {
-  try {
-    const app = new URL(applicationUrl), target = new URL(value);
-    if (app.protocol !== 'https:' || target.protocol !== 'https:' || target.hostname !== `observability.${app.hostname}` || target.port || target.username || target.password || target.pathname !== '/' || target.search || target.hash) return null;
-    return target.href;
-  } catch {return null;}
-}

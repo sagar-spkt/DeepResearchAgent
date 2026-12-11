@@ -1,3 +1,16 @@
+"""FastAPI HTTP API: conversations, research runs, documents, memory and admin.
+
+Request flow: browser -> Next.js (/api/* proxy adds the identity) -> this API.
+Every endpoint resolves the caller with an `auth` dependency and every lookup
+goes through `owned()`, so a user can only ever see their own rows; a foreign
+ID looks exactly like a missing one (404).
+
+Starting research does not run the agent here. `create_run` stores a queued
+`Run` row and (optionally) pokes SQS; the worker process picks it up. Progress
+is streamed back by polling the `events` table (`GET /api/runs/{id}/events`,
+Server-Sent Events, resumable with Last-Event-ID).
+"""
+
 import asyncio
 import json
 from contextlib import asynccontextmanager
@@ -69,6 +82,7 @@ def title_from_prompt(prompt: str, limit: int = 80) -> str:
 
 
 def owned(session, model, object_id, user):
+    """Load a row the user owns, or 404 (never reveal that someone else's row exists)."""
     row = session.get(model, object_id)
     if row is None or row.user_id != user.id:
         raise HTTPException(404, "Not found")
@@ -76,7 +90,13 @@ def owned(session, model, object_id, user):
 
 
 def serialize(session):
-    # PostgreSQL row lock; SQLite write-lock for isolated local/test use.
+    """Take the single global write lock for this transaction.
+
+    The app is small (one worker, a handful of users), so state changes that must
+    not interleave (queue admission, run leases, quotas, role changes) simply
+    serialize on one `worker_locks` row: SELECT ... FOR UPDATE on PostgreSQL,
+    BEGIN IMMEDIATE on SQLite. Simple to reason about; fine at this scale.
+    """
     if session.bind.dialect.name == "sqlite":
         session.execute(text("BEGIN IMMEDIATE"))
     return session.scalar(select(WorkerLock).where(WorkerLock.id == 1).with_for_update())
@@ -103,6 +123,7 @@ def create_app(settings=None, session_factory=None):
     )
     app.add_middleware(RequestBodyLimit, upload_limit=settings.max_upload_bytes + 1024 * 1024)
 
+    # --- Health probes (Kubernetes liveness / readiness) -----------------------
     @app.get("/health/live")
     @app.get("/healthz")
     def live():
@@ -114,6 +135,7 @@ def create_app(settings=None, session_factory=None):
         require_schema(factory)
         return {"status": "ok"}
 
+    # --- Identity ------------------------------------------------------------
     @app.get("/api/me")
     def me(user: User = Depends(current_user)):
         return user_dict(user)
@@ -130,6 +152,7 @@ def create_app(settings=None, session_factory=None):
             stored.email = email
             return user_dict(stored)
 
+    # --- Conversations ---------------------------------------------------------
     @app.get("/api/conversations")
     def conversations(user: User = Depends(current_user)):
         with factory() as session:
@@ -215,6 +238,7 @@ def create_app(settings=None, session_factory=None):
             session.delete(row)
         return Response(status_code=204)
 
+    # --- Research runs -------------------------------------------------------
     @app.post("/api/conversations/{conversation_id}/runs", status_code=202)
     def create_run(conversation_id: str, body: RunInput, user: User = Depends(approved_user)):
         with factory.begin() as session:
@@ -291,6 +315,8 @@ def create_app(settings=None, session_factory=None):
             raise HTTPException(400, "Invalid Last-Event-ID") from exc
 
         async def stream():
+            # Poll the events table and emit new rows as SSE frames. The run's events
+            # are durable, so a reconnecting client replays from its last event ID.
             nonlocal cursor
             # Bound each connection; clients reconnect with the last persisted event ID.
             for _ in range(600):
@@ -324,6 +350,7 @@ def create_app(settings=None, session_factory=None):
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    # --- Documents (private library, attached to conversations) ---------------
     @app.get("/api/documents")
     def documents(user: User = Depends(current_user)):
         with factory() as session:
@@ -430,6 +457,7 @@ def create_app(settings=None, session_factory=None):
             session.delete(document)
         return Response(status_code=204)
 
+    # --- Saved memory (only ever written by explicit user action) ---------------
     @app.get("/api/memories")
     def memories(user: User = Depends(current_user)):
         with factory() as session:
@@ -461,6 +489,7 @@ def create_app(settings=None, session_factory=None):
             session.delete(owned(session, Memory, memory_id, user))
         return Response(status_code=204)
 
+    # --- Administration (owner/admin only) ------------------------------------
     @app.get("/api/admin/users")
     def users(user: User = Depends(admin_user)):
         with factory() as session:
@@ -527,25 +556,8 @@ def create_app(settings=None, session_factory=None):
                     }
                     for row in data.get("data", [])
                 ],
-                "console_available": bool(settings.observability_console_url),
-                "console_url": settings.observability_console_url or None,
             }
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             raise HTTPException(503, "Langfuse metadata is temporarily unavailable") from exc
-
-    @app.get("/api/admin/access", status_code=204)
-    def administrator_access(user: User = Depends(admin_user)):
-        # Dedicated console proxy authenticates every request through the web BFF.
-        return Response(status_code=204)
-
-    @app.api_route(
-        "/api/admin/observability/{path:path}", methods=["GET", "POST", "PATCH", "DELETE"]
-    )
-    def observability(path: str, user: User = Depends(admin_user)):
-        # A subpath proxy cannot safely serve the native console without tested
-        # cookie/base-path/asset handling. Keep it closed until isolated ingress is verified.
-        raise HTTPException(
-            503, "Native Langfuse console gateway is not enabled; use the administrator trace view"
-        )
 
     return app
